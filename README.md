@@ -1,201 +1,239 @@
-# Python AnalySis for Time Series
+# PASTS — Python AnalySis for Time Series
 
 [![pytest](https://github.com/eurobios-mews-labs/pasts/actions/workflows/pytest.yml/badge.svg?event=push)](https://docs.pytest.org)
 [![Maintenance](https://img.shields.io/badge/Maintained%3F-yes-green.svg)](https://GitHub.com/eurobios-mews-labs/pasts/graphs/commit-activity)
 
+A unified interface for time series analysis and forecasting. All models — parametric (e.g. linear trend), ML/DL (via [Darts](https://unit8co.github.io/darts/)), and ensembles — share the same `TimeSeriesModel` interface.
 
-This package aims to structure the way time series analysis and forecasting is done. 
+### Features
 
-#### Purpose of the Package 
-+ The purpose of the package is to
-provide a collection of forecasting models 
-and analysis methods for time series in one unified library.
++ **Statistical testing** — stationarity, seasonality, normality, white noise, heteroscedasticity, Granger causality
++ **Decomposition** — imperative workflow with automatic recomposition: trend removal, scaling, arbitrary transforms
++ **Visualization** — `signal.plot` accessor with matplotlib and Plotly backends
++ **Pluggable models** — `LinearTrend`, `MovingAverageTrend`, `HPFilterTrend`, `STLTrend`, `EMDTrend`, `HighPassFilterTrend`, `Differencing`, `DartsModel`, `AggregatedModel`
 
-#### Features 
-+ Collection of analysis methods:
-  - Scipy and statsmodel for testing 
-  - Time series processing
-  - Statistical testing (stationarity, check seasonality, ...  )
-  - Visualization
-+ Collection of forecasting models using Darts, which is itself an aggregator of 
-   - scikit-learn
-   - tenserflow
-   - prophet
-   - Auto regression models (ARIMA, SARIMA, ....)
-   - etc.
+### Installation
 
-#### Installation 
-The package can be installed by :
 ```bash
-python3 -m pip install git+https://github.com/eurobios-mews-labs/pasts
-
+pip install git+https://github.com/eurobios-mews-labs/pasts
 ```
 
+## Architecture
 
-#### Building the documentation
-
-First, make sure you have sphinx and the Readthedocs theme installed.
-
-If you use pip, open a terminal and enter the following commands:
-```shell script
-pip install sphinx
-pip install sphinx_rtd_theme
+```
+Signal (extends DataCube)
+├── TimeSeriesModel (ABC)            — unified fit / transform / reverse_transform
+│   ├── LinearTrend                  — linear parametric model
+│   ├── NonParametricTrend           — MovingAverage, HPFilter, STL, EMD, HighPassFilter
+│   ├── DartsModel                   — wraps any Darts ML/DL estimator
+│   └── AggregatedModel              — RMSE-weighted ensemble
+├── Decomposition                    — records and reverses signal transformations
+├── ValidationAccessor (.validation) — train/test splits, optional cross-validation
+├── StatAccessor (.stat)             — statistical tests per column
+├── Metrics                          — R², MSE, RMSE, MAPE, SMAPE, MAE
+└── PlotAccessor (.plot)             — matplotlib / Plotly plots
 ```
 
-If you use conda, open an Anaconda Powershell Prompt and enter the following commands:
-```shell script
-conda install sphinx
-conda install sphinx_rtd_theme
-```
+**Typical workflow:**
+1. `signal.stat.test_*()` — run statistical tests
+2. `signal.validation_split()` — define train/test boundary
+3. `signal.decompose()` + `signal.decompositions["name"].apply_model()` — decompose and fit models
+4. `signal.forecast()` — predict through decomposition back to original space
+5. `signal.compute_scores()` — evaluate metrics on held-out set
+6. `signal.apply_model(AggregatedModel(...))` — combine models weighted by RMSE
 
-Then, in the same terminal or anaconda prompt, build the doc with:
-```shell script
-cd doc
-make html
-```
+Full example: [`examples/readme/model.py`](examples/readme/model.py)
 
-The documentation can then be accessed from `doc/_build/html/index.html`.
+## Quick start
 
+### Load data
 
-## Usage and example
-You can find examples for the `Signal` class for univariate and multivariate series here: `examples/ex_model.py`
-
-The `Operation` class can be used on its own. Find an example here: `examples/ex_operations.py`
-
-### Start project
-To start using the package, import you data as a pandas dataframe with a temporal index and use the `Signal` class.
 ```python
 import pandas as pd
-
-from darts.datasets import AirPassengersDataset
-from darts.models import AutoARIMA, Prophet, ExponentialSmoothing, XGBModel, VARIMA
-from darts.utils.utils import ModelMode, SeasonalityMode
-
+from darts.datasets import ETTh1Dataset
 from pasts.signal import Signal
-from pasts.visualization import Visualization
 
-series = AirPassengersDataset().load()
-dt = pd.DataFrame(series.values())
-dt.rename(columns={0: 'passengers'}, inplace=True)
-dt.index = series.time_index
-signal = Signal(dt)
-```
-### Visualize and analyze data
-The `properties` attribute contains some information about the data.
-Use the `Visualization` class to generate various types of plots.
-```python
-print(signal.properties)
-```
-Output:
-```python
->>> {'shape': (144, 1), 'types': passengers    float64
-dtype: object, 
-'is_univariate': True, 
-'nanSum': passengers   0
-dtype: int64, 
-'quantiles':   0.00   0.05   0.50    0.95    0.99   1.00
-passengers     104.0  121.6  265.5  488.15  585.79  622.0}
-```
-```python
-Visualization(signal).plot_signal()
-Visualization(signal).acf_plot()
-```
-Yield:
+# Electricity Transformer Temperature — 7 variables (6 power loads + oil temperature)
+# Hourly data from 2016-07 to 2018-06 (~17 400 observations)
+series = ETTh1Dataset().load()
+df_all = pd.DataFrame(series.values())
+df_all.columns = ['HUFL', 'HULL', 'MUFL', 'MULL', 'LUFL', 'LULL', 'OT']
+df_all.index = series.time_index
 
-<img src="examples/ex_plot1.png" alt="drawing" width="700"/>
-<img src="examples/ex_acf.png" alt="drawing" width="700"/>
+# Resample to daily frequency for manageable computation
+df_daily = df_all.resample('D').mean()
 
-You can also perform some statistical tests specific to time series.
-```python
-signal.apply_stat_test('stationary')
-signal.apply_stat_test('stationary', 'kpss')
-signal.apply_stat_test('seasonality')
-print(signal.tests_stat)
-```
-Output: Whether the null hypothesis is rejected and p-value for stationarity, seasonality period for seasonality.
-```python
->>> {'stationary: adfuller': (False, 0.9918802434376409),
-'stationary: kpss': (False, 0.01),
-'seasonality: check_seasonality': (<function check_seasonality at 0x000001D1D62EE310>, (True, 12))}
+# Focus on Oil Temperature (OT), the main target variable
+dt = df_daily[['OT']]
+signal = Signal(dt, path='examples/readme/ETTh1_univariate')
 ```
 
-### Machine Learning
-Choose a date to split the series between train and test.
+### Statistical tests
+
+All tests return a `pd.DataFrame` and are applied per-column on multivariate data.
+Results are also stored in `signal.tests_stat`.
+
 ```python
-timestamp = '1958-12-01'
+signal.stat.test_stationarity()
+signal.stat.test_stationarity(method='kpss')
+signal.stat.test_seasonality()
+```
+
+### Visualization
+
+```python
+signal.plot()        # raw signal
+signal.plot.acf()    # autocorrelation function
+```
+
+<img src="examples/readme/plot1.png" alt="signal plot" width="700"/>
+<img src="examples/readme/acf.png" alt="acf plot" width="700"/>
+
+### Train/test split
+
+```python
+timestamp = '2018-04-01'
 signal.validation_split(timestamp=timestamp)
-```
-The library provides some operations to apply before using forecasting models.
-In this example, both linear trend and seasonality are removed. Machine Learning models will be trained on the remainig series, then inverse functions will be applied to the predicted series.
-```python
-signal.apply_operations(['trend', 'seasonality'])
-Visualization(signal).plot_signal()
-```
-<img src="examples/ex_op.png" alt="drawing" width="700"/>
 
-Use the method `apply_model` to apply models of your choice. If the parameters `gridsearch` and `parameters` are passed, a gridsearch will be performed.
-```python
-signal.apply_model(ExponentialSmoothing())
-
-signal.apply_model(AutoARIMA())
-signal.apply_model(Prophet())
-
-# Be careful : if trend and seasonality were removed, this specific gridsearch cannot be performed.
-param_grid = {'trend': [ModelMode.ADDITIVE, ModelMode.MULTIPLICATIVE, ModelMode.NONE],
-              'seasonal': [SeasonalityMode.ADDITIVE, SeasonalityMode.MULTIPLICATIVE, SeasonalityMode.NONE],
-              }
-signal.apply_model(ExponentialSmoothing(), gridsearch=True, parameters=param_grid)
+signal.train_data   # pd.DataFrame — computed on demand
+signal.test_data    # pd.DataFrame — computed on demand
 ```
-You can pass a list of metrics to the method `compute_scores`. By default, it tries to compute R², MSE, RMSE, MAPE, SMAPE and MAE. Warnings are raised if some metrics are impossible to compute with this type of data.
-You can choose to compute scores time-wise or unit-wise with parameter `axis`. However, with univariate data it is preferable to keep the default value (axis=1, unit-wise).
+
+`signal.validation.split(timestamp)` is the accessor form; both are equivalent.
+
+### Decomposition
+
+Named decompositions allow trend removal while keeping everything linked to the parent signal.
+The split defined on the parent is automatically shared with each decomposition.
+
 ```python
-signal.compute_scores(list_metrics=['rmse', 'r2'])
+from pasts.components import MovingAverageTrend
+
+signal.decompose("MA_Trend")
+signal.decompositions["MA_Trend"] -= MovingAverageTrend(30)
+```
+
+Each operation is recorded symbolically; `compose()` walks the stack in reverse to reconstruct
+the original signal from a predicted residual.
+
+<img src="examples/readme/op.png" alt="decomposition" width="700"/>
+
+Available trend components:
+
+| Component | Description |
+|-----------|-------------|
+| `LinearTrend` | Linear parametric model |
+| `MovingAverageTrend` | Moving average filter |
+| `HPFilterTrend` | Hodrick-Prescott filter |
+| `STLTrend` | STL decomposition |
+| `EMDTrend` | Empirical Mode Decomposition |
+| `HighPassFilterTrend` | High-pass frequency filter |
+| `Differencing` | Transform-based detrending via `DataCube.apply()` |
+
+### Fitting models
+
+Models are applied directly on a named decomposition.
+`save_model=True` persists the fitted estimator and its predictions to disk (joblib, under `signal.path`).
+
+```python
+from darts.models import XGBModel, RandomForestModel
+
+signal.decompositions["MA_Trend"].apply_model(XGBModel(lags=250), save_model=True)
+signal.decompositions["MA_Trend"].apply_model(RandomForestModel(lags=250), save_model=True)
+```
+
+### Forecast
+
+`forecast()` composes predictions back to the original signal space through the decomposition.
+`signal.models["MA_Trend__XGBModel"]` is populated with the composed predictions afterwards.
+
+```python
+signal.forecast("MA_Trend__XGBModel", 100, save_model=True)
+signal.forecast("MA_Trend__RandomForestModel", 100, save_model=True)
+```
+
+### Scores
+
+```python
 signal.compute_scores()
-print(signal.models['Prophet']['scores'])
 ```
-Output:
-```python
->>> {'unit_wise':      
-                      r2        mse       rmse      mape     smape        mae
-component                                                                
-passengers        0.866962  590.08557  24.291677  3.694311  3.743241  18.008002, 
-'time_wise': {}}
-```
-```python
-print(signal.performance_models['unit_wise']['rmse'])
-```
-Output:
-```python
->>>               Prophet ExponentialSmoothing  AutoARIMA
-component                                            
-passengers     24.291677            40.306771   26.718103
 
-```
-Visualize predictions with the `Visualization` class:
-```python
-Visualization(signal).show_predictions()
-```
-<img src="examples/ex_pred.png" alt="drawing" width="700"/>
-
-When models have been trained, you can compute predictions for future dates using the `forecast`method by passing it the name of a trained model and the horizon of prediction.
-```python
-signal.forecast("Prophet", 100)
-signal.forecast("AutoARIMA", 100)
-signal.forecast("ExponentialSmoothing", 100)
-Visualization(signal).show_forecast()
-```
-<img src="examples/ex_fc.png" alt="drawing" width="700"/>
-
-#### Aggregation of models
-The method `apply_aggregated_model` aggregates the passed list of trained estimators according to their RMSE on train data. All passed models will be kept, so make sure to exclude models that are always less performant. The more a model performs compared to others, the greater its weight in agregation.
+Available metrics: `r2`, `mse`, `rmse`, `mape`, `smape`, `mae`.
 
 ```python
-signal.apply_aggregated_model([AutoARIMA(), Prophet()])
+signal.plot.predictions()    # predictions vs actual
+```
+
+<img src="examples/readme/pred.png" alt="predictions" width="700"/>
+
+### Aggregated model
+
+`AggregatedModel` combines models weighted by their RMSE on test data.
+
+```python
+from pasts.components.aggregated_model import AggregatedModel
+
+signal.apply_model(AggregatedModel(
+    {'MA_Trend__XGBModel': signal.models['MA_Trend__XGBModel']['model'],
+     'MA_Trend__RandomForestModel': signal.models['MA_Trend__RandomForestModel']['model']},
+), save_model=True)
 signal.compute_scores(axis=1)
-Visualization(signal).show_predictions()
-signal.forecast("AggregatedModel", 100)
+signal.compute_conf_intervals()
+signal.forecast("AggregatedModel", 100, save_model=True)
 ```
-<img src="examples/ex_fc_ag.png" alt="drawing" width="700"/>
 
-### Author
-<img src="logoEurobiosMewsLabs.png" alt="drawing" width="400"/>
+```python
+signal.plot.forecast()                        # all models
+signal.plot.forecast(aggregated_only=True)    # aggregated model only
+```
+
+<img src="examples/readme/fc.png" alt="forecast" width="700"/>
+<img src="examples/readme/fc_ag.png" alt="aggregated forecast" width="700"/>
+
+## Multivariate
+
+The same workflow applies to multivariate data. `test_causality()` is available for multivariate signals.
+
+```python
+df_m = df_daily[['HUFL', 'MUFL', 'LUFL', 'OT']]
+signal_m = Signal(df_m, path='examples/readme/ETTh1_multivariate')
+
+signal_m.stat.test_causality()
+
+timestamp = '2018-04-01'
+signal_m.validation_split(timestamp=timestamp)
+
+signal_m.decompose("MA_Trend")
+signal_m.decompositions["MA_Trend"] -= MovingAverageTrend(30)
+
+lags = [-325]
+signal_m.decompositions["MA_Trend"].apply_model(XGBModel(lags=lags), save_model=True)
+signal_m.decompositions["MA_Trend"].apply_model(RandomForestModel(lags=lags), save_model=True)
+
+signal_m.forecast("MA_Trend__XGBModel", 50, save_model=True)
+signal_m.forecast("MA_Trend__RandomForestModel", 50, save_model=True)
+signal_m.compute_scores(axis=1)
+
+signal_m.apply_model(AggregatedModel(
+    {'MA_Trend__XGBModel': signal_m.models['MA_Trend__XGBModel']['model'],
+     'MA_Trend__RandomForestModel': signal_m.models['MA_Trend__RandomForestModel']['model']},
+), save_model=True)
+signal_m.compute_scores()
+
+signal_m.forecast("AggregatedModel", 50, save_model=True)
+```
+
+<img src="examples/readme/forecast.png" alt="multivariate forecast" width="700"/>
+
+## Documentation
+
+```bash
+pip install sphinx sphinx_rtd_theme
+cd doc && make html
+```
+
+Then open `doc/_build/html/index.html`.
+
+---
+
+<img src="examples/readme/mews_labs.png" alt="Eurobios Mews Labs" width="400"/>

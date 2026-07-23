@@ -8,184 +8,311 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and limitations under the License.
 
+from __future__ import annotations
+
 from itertools import combinations
-from typing import Union
+from typing import TYPE_CHECKING
 
 import pandas as pd
-
 from darts import TimeSeries
 from darts.utils.statistics import check_seasonality
+from scipy.stats import shapiro, jarque_bera
+from statsmodels.stats.diagnostic import acorr_ljungbox, het_arch
 from statsmodels.tsa.stattools import adfuller, kpss, grangercausalitytests
 
-dict_test_uni_variate = {'stationary': ['kpss', 'adfuller'],
-                         'seasonality': ['check_seasonality']
-                         }
+if TYPE_CHECKING:
+    from pasts.signal import Signal
 
-dict_test_multi_variate = {'causality': ['grangercausalitytests']}
-
-dict_test = {'stationary': ['kpss', 'adfuller'],
-             'seasonality': 'check_seasonality',
-             'causality': 'grangercausalitytests'}
+_STATIONARITY_METHODS = {'adfuller', 'kpss'}
+_NORMALITY_METHODS = {'shapiro': shapiro, 'jarque_bera': jarque_bera}
 
 
-def check_arguments(
-        condition: bool,
-        message: str = ""):
-    """
-    Checks  boolean condition and raises a ValueError.
-    """
+def _check_nan(data: pd.DataFrame) -> None:
+    """Raise ValueError if data contains NaN values."""
+    if data.isna().any().any():
+        n = int(data.isna().sum().sum())
+        cols = list(data.columns[data.isna().any()])
+        raise ValueError(
+            f"Data contains {n} NaN value(s) in column(s) {cols}. "
+            f"Statistical tests require NaN-free data. "
+            f"Handle missing values before running tests "
+            f"(e.g. df.fillna(), df.dropna(), df.interpolate())."
+        )
 
-    if condition:
-        raise TypeError(message)
 
+class StatAccessor:
+    """Accessor for statistical tests on a Signal.
 
-class TestStatistics:
-    """
-    A class to apply statistical tests on a Signal object.
+    Returned by ``signal.stat``. Each method runs a specific test
+    family and returns a :class:`pd.DataFrame` with structured results.
 
-    Attributes
-    ----------
-    __signal : Signal
-        Passed Signal object
+    Usage::
 
-    Methods
-    -------
-    is_stationary(alpha, test_name, *args, **kwargs) :
-        Applies a stationarity test on entire dataset.
-    is_seasonal(*args, **kwargs) :
-        Tests seasonality in signal.
-    test_causality(alpha, maxlag, *args, **kwargs) :
-        Tests granger causality between features.
-    apply(type_test, test_stat_name, *args, **kwargs) :
-        Applies requested test.
+        signal.stat.test_stationarity()               # ADF per column
+        signal.stat.test_stationarity(method='kpss')   # KPSS per column
+        signal.stat.test_seasonality()                 # per column
+        signal.stat.test_causality()                   # all column pairs
     """
 
-    def __init__(self, signal: "Signal"):
-        """
-        Constructs all the necessary attributes for the TestStatistics object.
+    def __init__(self, signal: Signal):
+        self._signal = signal
+
+    def test_stationarity(self, method: str = 'adfuller',
+                          alpha: float = 0.05, **kwargs) -> pd.DataFrame:
+        """Per-column stationarity test using ADF or KPSS.
 
         Parameters
         ----------
-        signal : Signal
-                Signal object on which to apply tests.
-        """
-        self.__signal = signal
-
-    def is_stationary(self, alpha: int = 0.05, test_name='kpss', *args, **kwargs) -> tuple:
-        """
-        Applies a stationarity test on the entire dataset.
-
-        Parameters
-        ----------
-        test_name : str
-            Name of stationarity test to use
+        method : str
+            ``'adfuller'`` (default) or ``'kpss'``.
         alpha : float
-            Significance level (default=0.05)
+            Significance level (default 0.05).
+        **kwargs
+            Passed to the underlying statsmodels function.
 
         Returns
         -------
-        Whether the null hypothesis is rejected and p-value
+        pd.DataFrame
+            Columns: ``statistic``, ``p_value``, ``n_lags``, ``n_obs``, ``stationary``.
+            Indexed by signal column names.
         """
+        if method not in _STATIONARITY_METHODS:
+            raise ValueError(
+                f"Unknown method {method!r}. Choose from {sorted(_STATIONARITY_METHODS)}."
+            )
+        _check_nan(self._signal.data)
+        rows = []
+        for col in self._signal.data.columns:
+            series = self._signal.data[col]
+            if method == 'adfuller':
+                result = adfuller(series, **kwargs)
+                rows.append({
+                    'statistic': result[0],
+                    'p_value': result[1],
+                    'n_lags': result[2],
+                    'n_obs': result[3],
+                    'stationary': result[1] <= alpha,
+                })
+            else:  # kpss
+                result = kpss(series, **kwargs)
+                rows.append({
+                    'statistic': result[0],
+                    'p_value': result[1],
+                    'n_lags': result[2],
+                    'n_obs': len(series),
+                    'stationary': result[1] > alpha,
+                })
+        df = pd.DataFrame(rows, index=self._signal.data.columns)
+        self._signal._tests_stat['stationarity'] = df
+        return df
 
-        if test_name == 'adfuller':
-            """
-               Results of Dickey-Fuller Test, with :\n'
-               'Null Hypothesis (HO): The time series is non-stationary. In other words,'
-               ' it has some time-dependent structure and does not have constant variance over time.\n'
-               'Alternate Hypothesis(HA): Series is stationary .'
-            alpha: 
-            """
-            df_test = adfuller(self.__signal.data, *args, **kwargs)
-            df_output = pd.Series(df_test[0:4],
-                                  index=['Test Statistic', 'p-value', '#Lags Used', 'Number of Observations Used'])
-            return df_output['p-value'] <= alpha, df_output['p-value']
-
-        else:
-            """
-              'Results of KPSS Test, with :\n'
-               'Null Hypothesis (HO): Series is trend stationary or series has no unit root.\n'
-               'Alternate Hypothesis(HA): Series is non-stationary or series has a unit root.
-            """
-            kpss_test = kpss(self.__signal.data, *args, **kwargs)
-            kpss_output = pd.Series(kpss_test[0:3], index=['Test Statistic', 'p-value', '#Lags Used'])
-            return kpss_output['p-value'] > alpha, kpss_output['p-value']
-
-    def is_seasonal(self, *args, **kwargs) -> tuple:
-        """
-        Tests seasonality in signal.
-
-        Returns
-        -------
-        Whether a seasonality was detected and the seasonality period.
-        """
-        return check_seasonality, check_seasonality(TimeSeries.from_dataframe(
-            self.__signal.data), *args, **kwargs)
-
-    def test_causality(self, alpha: int = 0.05, maxlag: int = 1, *args, **kwargs) -> dict:
-        """
-        Tests granger causality between features.
+    def test_seasonality(self, **kwargs) -> pd.DataFrame:
+        """Per-column seasonality detection.
 
         Parameters
         ----------
-        alpha : float
-            Significance level (default=0.05)
+        **kwargs
+            Passed to ``darts.utils.statistics.check_seasonality``.
+
+        Returns
+        -------
+        pd.DataFrame
+            Columns: ``seasonal``, ``period``.
+            Indexed by signal column names.
+        """
+        _check_nan(self._signal.data)
+        rows = []
+        for col in self._signal.data.columns:
+            ts = TimeSeries.from_dataframe(self._signal.data[[col]])
+            is_seasonal, period = check_seasonality(ts, **kwargs)
+            rows.append({
+                'seasonal': is_seasonal,
+                'period': period,
+            })
+        df = pd.DataFrame(rows, index=self._signal.data.columns)
+        self._signal._tests_stat['seasonality'] = df
+        return df
+
+    def test_causality(self, maxlag: int = 1,
+                       alpha: float = 0.05, **kwargs) -> pd.DataFrame:
+        """Granger causality test for all column pairs.
+
+        Parameters
+        ----------
         maxlag : int
-            Computes the test for all lags up to maxlag
+            Maximum lag to test (default 1).
+        alpha : float
+            Significance level (default 0.05).
+        **kwargs
+            Passed to ``statsmodels.tsa.stattools.grangercausalitytests``.
 
         Returns
         -------
-        Dictionary containing tests results.
-        keys: 'feature1 --> feature2'
-        values: Whether the null hypothesis (absence of correlation) is rejected and the p-value.
-        """
-        names = self.__signal.data.columns
-        results = {}
-        pairs = list(combinations(names, 2))
-        for pair in pairs:
-            series1, series2 = pair
-            result_1_2 = grangercausalitytests(self.__signal.data[[series1, series2]], maxlag, verbose=False,
-                                               *args, **kwargs)
-            result_2_1 = grangercausalitytests(self.__signal.data[[series2, series1]], maxlag, verbose=False,
-                                               *args, **kwargs)
-            pvalue1 = result_1_2[1][0]['ssr_ftest'][1]
-            pvalue2 = result_2_1[1][0]['ssr_ftest'][1]
-            results[f"{series1}-->{series2}"] = (pvalue1 <= alpha, pvalue1)
-            results[f"{series2}-->{series1}"] = (pvalue2 <= alpha, pvalue2)
-        return results
+        pd.DataFrame
+            Columns: ``statistic``, ``p_value``, ``causal``.
+            Indexed by directed pair strings (e.g. ``"A-->B"``).
 
-    def apply(self, type_test: str, test_stat_name: str, *args, **kwargs) -> Union[tuple, dict]:
+        Raises
+        ------
+        ValueError
+            If the signal is univariate (causality requires at least 2 columns).
         """
-        Applies requested test.
+        _check_nan(self._signal.data)
+        if self._signal.properties['is_univariate']:
+            raise ValueError(
+                "Causality tests require multivariate data (at least 2 columns)."
+            )
+        names = self._signal.data.columns
+        rows = []
+        index = []
+        for s1, s2 in combinations(names, 2):
+            result_12 = grangercausalitytests(
+                self._signal.data[[s1, s2]], maxlag, **kwargs
+            )
+            result_21 = grangercausalitytests(
+                self._signal.data[[s2, s1]], maxlag, **kwargs
+            )
+            stat12 = result_12[1][0]['ssr_ftest'][0]
+            pv12 = result_12[1][0]['ssr_ftest'][1]
+            stat21 = result_21[1][0]['ssr_ftest'][0]
+            pv21 = result_21[1][0]['ssr_ftest'][1]
+
+            rows.append({'statistic': stat12, 'p_value': pv12, 'causal': pv12 <= alpha})
+            index.append(f"{s1}-->{s2}")
+            rows.append({'statistic': stat21, 'p_value': pv21, 'causal': pv21 <= alpha})
+            index.append(f"{s2}-->{s1}")
+
+        df = pd.DataFrame(rows, index=index)
+        self._signal._tests_stat['causality'] = df
+        return df
+
+    def test_normality(self, method: str = 'shapiro',
+                       alpha: float = 0.05, **kwargs) -> pd.DataFrame:
+        """Per-column normality test.
 
         Parameters
         ----------
-        type_test : str
-            Type of test to apply ('stationary', 'seasonality' or 'causality')
-        test_stat_name : str
-            Name of test to apply
+        method : str
+            ``'shapiro'`` (default) or ``'jarque_bera'``.
+        alpha : float
+            Significance level (default 0.05).
+        **kwargs
+            Passed to the underlying scipy function.
 
         Returns
         -------
-        Result of corresponding test function
+        pd.DataFrame
+            Columns: ``statistic``, ``p_value``, ``normal``.
+            Indexed by signal column names.
         """
-        if self.__signal.properties['is_univariate']:
-            dict_test_ = dict_test_uni_variate
-        else:
-            dict_test_ = dict_test_multi_variate
+        if method not in _NORMALITY_METHODS:
+            raise ValueError(
+                f"Unknown method {method!r}. Choose from {sorted(_NORMALITY_METHODS)}."
+            )
+        _check_nan(self._signal.data)
+        func = _NORMALITY_METHODS[method]
+        rows = []
+        for col in self._signal.data.columns:
+            result = func(self._signal.data[col], **kwargs)
+            rows.append({
+                'statistic': result.statistic,
+                'p_value': result.pvalue,
+                'normal': result.pvalue > alpha,
+            })
+        df = pd.DataFrame(rows, index=self._signal.data.columns)
+        self._signal._tests_stat['normality'] = df
+        return df
 
-        check_arguments(
-            type_test not in dict_test_.keys(),
-            f"Select the type of statistical test from: {dict_test_.keys()}.",
-        )
+    def test_whitenoise(self, lags: int = 10,
+                        alpha: float = 0.05, **kwargs) -> pd.DataFrame:
+        """Per-column Ljung-Box test for white noise (no autocorrelation).
 
-        check_arguments(
-            test_stat_name not in dict_test_[type_test],
-            f"Select correct test from: {dict_test_[type_test]}.",
-        )
+        Parameters
+        ----------
+        lags : int
+            Number of lags to test (default 10).
+        alpha : float
+            Significance level (default 0.05).
+        **kwargs
+            Passed to ``statsmodels.stats.diagnostic.acorr_ljungbox``.
 
-        if type_test == 'stationary':
-            return self.is_stationary(test_name=test_stat_name, *args, **kwargs)
-        elif type_test == 'seasonality':
-            return self.is_seasonal(*args, **kwargs)
-        else:
-            return self.test_causality(*args, **kwargs)
+        Returns
+        -------
+        pd.DataFrame
+            Columns: ``statistic``, ``p_value``, ``white_noise``.
+            Indexed by signal column names.
+        """
+        _check_nan(self._signal.data)
+        rows = []
+        for col in self._signal.data.columns:
+            lb = acorr_ljungbox(self._signal.data[col], lags=lags,
+                                return_df=True, **kwargs)
+            # Use the last lag (most conservative)
+            last = lb.iloc[-1]
+            rows.append({
+                'statistic': last['lb_stat'],
+                'p_value': last['lb_pvalue'],
+                'white_noise': last['lb_pvalue'] > alpha,
+            })
+        df = pd.DataFrame(rows, index=self._signal.data.columns)
+        self._signal._tests_stat['whitenoise'] = df
+        return df
+
+    def test_heteroscedasticity(self, nlags: int = 5,
+                                alpha: float = 0.05,
+                                **kwargs) -> pd.DataFrame:
+        """Per-column ARCH test for heteroscedasticity.
+
+        Parameters
+        ----------
+        nlags : int
+            Number of lags for the ARCH test (default 5).
+        alpha : float
+            Significance level (default 0.05).
+        **kwargs
+            Passed to ``statsmodels.stats.diagnostic.het_arch``.
+
+        Returns
+        -------
+        pd.DataFrame
+            Columns: ``statistic``, ``p_value``, ``homoscedastic``.
+            Indexed by signal column names.
+        """
+        _check_nan(self._signal.data)
+        rows = []
+        for col in self._signal.data.columns:
+            result = het_arch(self._signal.data[col], nlags=nlags, **kwargs)
+            rows.append({
+                'statistic': result[0],
+                'p_value': result[1],
+                'homoscedastic': result[1] > alpha,
+            })
+        df = pd.DataFrame(rows, index=self._signal.data.columns)
+        self._signal._tests_stat['heteroscedasticity'] = df
+        return df
+
+    def all(self, alpha: float = 0.05, **kwargs) -> dict[str, pd.DataFrame]:
+        """Run all applicable tests and return results.
+
+        Parameters
+        ----------
+        alpha : float
+            Significance level (default 0.05).
+        **kwargs
+            Passed to individual test methods.
+
+        Returns
+        -------
+        dict[str, pd.DataFrame]
+            Keys are test names, values are result DataFrames.
+        """
+        results = {
+            'stationarity': self.test_stationarity(alpha=alpha),
+            'seasonality': self.test_seasonality(**kwargs),
+            'normality': self.test_normality(alpha=alpha),
+            'whitenoise': self.test_whitenoise(alpha=alpha),
+            'heteroscedasticity': self.test_heteroscedasticity(alpha=alpha),
+        }
+        if not self._signal.properties['is_univariate']:
+            results['causality'] = self.test_causality(alpha=alpha)
+        return results

@@ -1,14 +1,15 @@
 import numpy as np
 from darts.datasets import AirPassengersDataset
 
-from pasts.operations import Trend
+from pasts.components import DartsModel, LinearTrend, NonParametricTrend
+from pasts.components.aggregated_model import AggregatedModel
+from pasts.core.base_model import TimeSeriesModel
 
 
 def test_trend():
-    trend = Trend()
+    trend = LinearTrend()
     series = AirPassengersDataset().load()
-    self = trend
-    dataframe = series.pd_dataframe()
+    dataframe = series.to_dataframe()
     dataframe["#Passengers2"] = dataframe["#Passengers"]
     dataframe["#Passengers2"] *= 100
     i = 10
@@ -18,3 +19,10 @@ def test_trend():
     assert len(trend.coef_) == dataframe.shape[1]
     assert len(trend.intercept_) == dataframe.shape[1]
     assert all(dataframe.columns == trend.transform(10).columns)
+
+
+def test_hierarchy():
+    assert issubclass(LinearTrend, TimeSeriesModel)
+    assert issubclass(NonParametricTrend, TimeSeriesModel)
+    assert issubclass(DartsModel, TimeSeriesModel)
+    assert issubclass(AggregatedModel, TimeSeriesModel)

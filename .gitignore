@@ -3,3 +3,6 @@
 *.lock
 readme_old.md
 /doc/_build/
+*DE.md
+*data/
+*jlib

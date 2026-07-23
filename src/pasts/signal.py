@@ -9,72 +9,59 @@
 # See the License for the specific language governing permissions and limitations under the License.
 
 import copy
-import warnings
-from abc import ABC
-from typing import Union
-import joblib
 import os
-import glob
-import re
+from typing import Union
 
-import numpy as np
 import pandas as pd
-from darts import TimeSeries
 
-from pasts.model import Model, AggregatedModel
-from pasts.operations import Operation
-from pasts.statistical_tests import TestStatistics, dict_test
-from pasts.validation import Validation
+from pasts.core.base_model import TimeSeriesModel
+from pasts.core.datacube import DataCube, _make_future_index
+from pasts.core.decomposition import DecompositionModel
+from pasts.core.model_result import ModelResult
+from pasts.covariates import Covariates, validate_covariates
+from pasts.components.darts_model import DartsModel
+from pasts.statistical_tests import StatAccessor
+from pasts.validation import ValidationAccessor
 from pasts.metrics import Metrics
+from pasts import persistence
+from pasts.visualization import PlotAccessor
+from pasts.prediction_intervals import CIAccessor
+from pasts.core.handle_nan import NaNHandler
 
 
-def profiling(data: pd.DataFrame) -> dict:
-    """
-    Finds some properties about time series.
+class Signal(DataCube):
+    """A class to represent a signal.
 
-    Parameters
-    ----------
-    data: pd.Dataframe
-        Dataframe of time series with time as index and entities as columns.
-
-    Returns
-    -------
-    Dictionary of properties of passed dataset.
-    """
-    return {'shape': data.shape,
-            'types': data.dtypes,
-            'is_univariate': data.shape[1] == 1,
-            'nanSum': data.isnull().sum(),
-            'quantiles': data.quantile([0, 0.05, 0.50, 0.95, 0.99, 1]).T}
-
-
-class Signal(ABC):
-    """
-    A class to represent a signal.
+    Combines data storage, model fitting, scoring, and
+    forecasting in a single orchestrator.
 
     Attributes
     ----------
     models : dict
-        keys: models applied on the series
-        values: dictionary of predictions and best parameters
-
-    Methods
-    -------
-    apply_stat_test(type_test, test_stat_name = None, *args, **kwargs):
-        Applies statistical test to the univariate or multivariate series.
-    validation_split(timestamp, n_splits_cv = None):
-        Splits the series between train and test sets.
-    apply_model(model, gridsearch = False, parameters = None):
-        Applies statistical, machine learning of deep learning model to the series.
-    compute_scores(list_metrics: list[str] = None, axis=1)
-        Computes scores of models on test data.
-    apply_aggregated_model(list_models, refit=False)
-        Aggregates a given list of models according to their performance on test data.
-    forecast(model_name: str, horizon: int)
-        Generates forecasts for future dates.
+        keys: model names, values: :class:`ModelResult` instances.
     """
 
-    def __init__(self, data: pd.DataFrame, path: str):
+    _metadata = [
+        '_ops', 'path', '_properties', '_tests_stat',
+        '_validation', 'models', '_decompositions',
+        '_performance_models', '_covariates',
+    ]
+
+    # -------------------------------------------------------------------
+    # Init
+    # -------------------------------------------------------------------
+
+    @staticmethod
+    def _profiling(data: pd.DataFrame) -> dict:
+        """Compute basic properties of the time series."""
+        df = pd.DataFrame(data)
+        return {'shape': df.shape,
+                'types': df.dtypes,
+                'is_univariate': df.shape[1] == 1,
+                'nanSum': df.isnull().sum(),
+                'quantiles': df.quantile([0, 0.05, 0.50, 0.95, 0.99, 1]).T}
+
+    def __init__(self, data: pd.DataFrame, path: str = None):
         """
         Constructs all the necessary attributes for the signal object.
 
@@ -83,115 +70,206 @@ class Signal(ABC):
         data : pd.Dataframe
                 Dataframe of time series with time as index and one or several entities as columns.
                 Index must be of type DatetimeIndex.
-        path : str
+        path : str, optional
                 The path to the directory where the Signal data will be stored. The directory may or
                 may not exist. If it doesn't exist, it will be created automatically.
+                If None, no directory is created.
         """
-        if not os.path.exists(path):
+        if path and not os.path.exists(path):
             os.makedirs(path)
+        super().__init__(data)
         self.path = path
-        self.__data = data
-        self.__rest_data = data.copy()
-        self.__operation_train = None
-        self.__operation_data = None
-        self.__properties = profiling(data)
-        self.__tests_stat = {}
-        self.__train_data = None
-        self.__test_data = None
-        self.__rest_train_data = None
-        self.__cv_tseries = None
+        self._properties = Signal._profiling(data)
+        self._tests_stat = {}
+        self._validation = ValidationAccessor(self)
         self.models = {}
-        self.__performance_models = {}
+        self._decompositions = {}
+        self._performance_models = {}
+        self._covariates = Covariates()
 
-    @property
-    def data(self):
-        """Input time series as a pandas dataframe"""
-        return self.__data
-
-    @property
-    def rest_data(self):
-        """Residual after applying operations to the data"""
-        return self.__rest_data
-
-    @property
-    def operation_data(self):
-        """Operation object called on data"""
-        return self.__operation_data
-
-    @property
-    def operation_train(self):
-        """Operation object called on train set"""
-        return self.__operation_train
-
-    @property
-    def train_data(self):
-        """Train set as a pandas dataframe"""
-        return self.__train_data
-
-    @property
-    def test_data(self):
-        """Test set as a pandas dataframe"""
-        return self.__test_data
-
-    @property
-    def rest_train_data(self):
-        """Residual after applying operations to train set"""
-        return self.__rest_train_data
+    # -------------------------------------------------------------------
+    # Properties
+    # -------------------------------------------------------------------
 
     @property
     def properties(self):
         """Dictionary of properties of the signal"""
-        return self.__properties
+        return self._properties
 
     @property
     def tests_stat(self):
         """Dictionary of statistical tests applied on data"""
-        return self.__tests_stat
+        return self._tests_stat
 
     @property
     def performance_models(self):
         """Dictionary containing a maximum of 2 other dictionaries for unit-wise or time-wise scores. Dictionaries
         contain a dataframe for each scorer, with scores computed for all models."""
-        return self.__performance_models
+        return self._performance_models
 
-    def apply_stat_test(self, type_test: str, test_stat_name: str = None, *args, **kwargs) -> None:
-        """
-        Applies statistical test to the univariate or multivariate series.
+    # -------------------------------------------------------------------
+    # Data access: train/test, covariates, NaN handling
+    # -------------------------------------------------------------------
 
-        Fills the attribute tests_stat.
+    @property
+    def train_data(self):
+        """Train set as a pandas dataframe (computed on demand from validation split)."""
+        ts = self._validation._timestamp
+        return None if ts is None else self.data.loc[self.data.index <= ts]
+
+    @property
+    def test_data(self):
+        """Test set as a pandas dataframe (computed on demand from validation split)."""
+        ts = self._validation._timestamp
+        return None if ts is None else self.data.loc[self.data.index > ts]
+
+    @property
+    def covariates(self) -> Covariates:
+        """Registered covariates (past, future, static)."""
+        return self._covariates
+
+    def set_covariates(
+        self,
+        past_covariates: pd.DataFrame = None,
+        future_covariates: pd.DataFrame = None,
+        static_covariates: pd.DataFrame = None,
+    ) -> None:
+        """Register covariates on the signal.
 
         Parameters
         ----------
-        type_test : str
-                Type of test to be applied: stationary or seasonality for univariate series, causality for multivariate
-        test_stat_name : str, optional
-                adfuller or kpss if type_test is stationary (default is adfuller)
-                ignored if type_test is seasonality or causality
-
-        Returns
-        -------
-        None
+        past_covariates : pd.DataFrame, optional
+            Past covariates. Index must cover the signal's DatetimeIndex.
+        future_covariates : pd.DataFrame, optional
+            Future covariates. Index must cover the signal period and
+            extend far enough for forecasting (validated at forecast time).
+        static_covariates : pd.DataFrame, optional
+            Static (time-invariant) covariates.
         """
-        call_test = TestStatistics(self)
-        if (type_test == 'stationary') & (test_stat_name is None):
-            test_stat_name = 'adfuller'
-            self.tests_stat[f"{type_test}: {test_stat_name}"] = call_test.apply(type_test, test_stat_name,
-                                                                                *args, **kwargs)
-        elif (type_test == 'stationary') & (test_stat_name is not None):
-            self.tests_stat[f"{type_test}: {test_stat_name}"] = call_test.apply(type_test, test_stat_name,
-                                                                                *args, **kwargs)
-        else:
-            test_stat_name = dict_test[type_test]
-            self.tests_stat[f"{type_test}: {test_stat_name}"] = call_test.apply(type_test, test_stat_name,
-                                                                                *args, **kwargs)
+        cov = Covariates(
+            past=past_covariates,
+            future=future_covariates,
+            static=static_covariates,
+        )
+        validate_covariates(self.data.index, cov)
+        self._covariates = cov
+
+    @property
+    def handle_nan(self) -> NaNHandler:
+        """Accessor for NaN handling.
+
+        Usage::
+
+            signal.handle_nan.fill(value=0)
+            signal.handle_nan.interpolate(max_consecutive=5)
+            signal.handle_nan.extrapolate(method='ffill')
+            signal.handle_nan.before_launch(value=0)
+            signal.handle_nan.after_stops(value=0)
+
+            # chainable
+            signal.handle_nan.before_launch(0).interpolate(max_consecutive=5).after_stops(0)
+        """
+        return NaNHandler(self)
+
+    # -------------------------------------------------------------------
+    # Decomposition
+    # -------------------------------------------------------------------
+
+    def decompose(self, name: str = "default") -> None:
+        """Create a named decomposition slot.
+
+        The returned :class:`Decomposition` supports in-place operators
+        (``-=``, ``+=``, …) and :meth:`~Decomposition.apply_model`.
+
+        Parameters
+        ----------
+        name : str
+            Decomposition name (default ``"default"``).
+        """
+        self._decompositions[name] = DecompositionModel()
+
+    @property
+    def decompositions(self) -> dict:
+        """Named decompositions created by :meth:`decompose`."""
+        return self._decompositions
+
+    @property
+    def residual(self):
+        """Shortcut for ``decompositions["default"]``."""
+        return self._decompositions.get("default")
+
+    @residual.setter
+    def residual(self, value):
+        self._decompositions["default"] = value
+
+    # -------------------------------------------------------------------
+    # Accessors: plot, stat, validation, ci
+    # -------------------------------------------------------------------
+
+    @property
+    def plot(self) -> PlotAccessor:
+        """Accessor for visualization methods.
+
+        Usage::
+
+            signal.plot()                              # raw signal
+            signal.plot.acf()                          # autocorrelation
+            signal.plot.predictions()                  # predictions (matplotlib)
+            signal.plot.predictions(backend="plotly")  # predictions (plotly)
+            signal.plot.forecast()                     # forecast (matplotlib)
+            signal.plot.forecast(backend="plotly")     # forecast (plotly)
+        """
+        return PlotAccessor(self)
+
+    @property
+    def stat(self) -> StatAccessor:
+        """Accessor for statistical tests.
+
+        Usage::
+
+            signal.stat.test_stationarity()               # ADF per column
+            signal.stat.test_stationarity(method='kpss')   # KPSS per column
+            signal.stat.test_seasonality()                 # per column
+            signal.stat.test_causality()                   # all column pairs
+        """
+        return StatAccessor(self)
+
+    @property
+    def validation(self) -> ValidationAccessor:
+        """Accessor for train/test split operations.
+
+        Usage::
+
+            signal.validation.split("2020-01-01")
+            signal.train_data                        # .loc slice, computed on demand
+            signal.test_data                         # .loc slice, computed on demand
+            signal.validation.split("2020-01-01", n_splits_cv=5)
+            signal.validation.cv_tseries
+        """
+        return self._validation
+
+    @property
+    def ci(self) -> CIAccessor:
+        """Accessor for prediction-interval computation.
+
+        Usage::
+
+            signal.ci.compute()                                     # empirical
+            signal.ci.compute(method="bootstrap", random_state=42)  # residual bootstrap
+            signal.ci.compute(method="bootstrap_full", n_bootstrap=200)
+        """
+        return CIAccessor(self)
+
+    # -------------------------------------------------------------------
+    # Validation
+    # -------------------------------------------------------------------
 
     def validation_split(self, timestamp: Union[int, str, pd.Timestamp], n_splits_cv=None) -> None:
         """
         Splits the series between train and test sets.
 
-        If n_splits_cv is filled, yields train and test indices for cross-validation.
-
-        Fills the attributes train_data, test_data and rest_train_data (with train_data per default)
+        Delegates to :meth:`signal.validation.split`.
+        Also accessible via ``signal.validation.split(timestamp)``.
 
         Parameters
         ----------
@@ -199,78 +277,107 @@ class Signal(ABC):
                 Time index to split between train and test sets
         n_splits_cv : int, optional
                 Number of folds for cross-validation
-
-        Returns
-        -------
-        None
         """
-        call_validation = Validation(self.data)
-        call_validation.split_cv(timestamp, n_splits_cv)
-        if call_validation.train_data.shape[0] < 2:
-            raise ValueError("Train set is empty or too small.")
-        self.__train_data = call_validation.train_data
-        self.__test_data = call_validation.test_data
-        self.__cv_tseries = call_validation.cv_tseries
-        self.__rest_train_data = self.train_data.copy()
+        self._validation.split(timestamp, n_splits_cv)
 
-    def apply_operations(self, list_op: list[str]) -> None:
-        """
-        Applies operations on whole data and train data if it exists.
+    # -------------------------------------------------------------------
+    # Modeling: fit, predict, aggregate
+    # -------------------------------------------------------------------
 
-        Parameters
-        ----------
-        list_op : list[str]
-            List of names of operations to apply ('trend', 'seasonality').
-            Only works if time index is of type DatetimeIndex.
+    @staticmethod
+    def _check_nan_for_model(data: pd.DataFrame, model: "TimeSeriesModel", context: str) -> None:
+        """Raise ValueError if *data* has NaN and *model* is not nan_safe."""
+        if data.isna().any().any() and not model.nan_safe:
+            n_nan = int(data.isna().sum().sum())
+            cols = list(data.columns[data.isna().any()])
+            raise ValueError(
+                f"Cannot {context} model '{model.name}': data contains {n_nan} "
+                f"NaN value(s) in column(s) {cols}. "
+                f"{model.name} does not support NaN (nan_safe=False). "
+                f"Handle missing values before fitting "
+                f"(e.g. df.fillna(), df.dropna(), df.interpolate())."
+            )
 
-        Returns
-        -------
-        None
-        """
-        if self.train_data is None:
-            raise Exception('No train data found. Perform split before applying operations.')
-        self.__operation_data = Operation(self.data)
-        self.__rest_data = self.operation_data.fit_transform(list_op)
-        if self.train_data is not None:
-            self.__operation_train = Operation(self.train_data)
-            self.__rest_train_data = self.operation_train.fit_transform(list_op)
+    def _fit_and_predict(self, model: TimeSeriesModel) -> ModelResult:
+        """Fit a TimeSeriesModel on train data and predict on test set."""
+        self._check_nan_for_model(self.train_data, model, "fit")
+        model.fit(self.train_data, covariates=self._covariates)
+        predictions = model.forecast(len(self.test_data))
+        # Align prediction index with test_data to avoid index mismatch
+        # (e.g. Darts may produce slightly different DatetimeIndex values)
+        if len(predictions) == len(self.test_data):
+            predictions.index = self.test_data.index
+        return ModelResult(
+            estimator_on_train=model,
+            predictions=predictions,
+            best_parameters=getattr(model, 'best_params_', None) or "default",
+            _data=self.data,
+            _covariates=self._covariates,
+        )
 
     def apply_model(self,
                     model: object,
                     gridsearch: bool = False,
                     parameters: dict = None,
-                    save_model: bool = False) -> None:
+                    save_model: bool = False,
+                    decomposition: str = None) -> None:
         """
-        Applies statistical, machine learning of deep learning model to the series.
+        Applies a model to the series.
+
+        Accepts any :class:`TimeSeriesModel` instance (``DartsModel``, ``LinearTrend``,
+        ``AggregatedModel``, …) or a raw Darts model (auto-wrapped in ``DartsModel``).
 
         Fills the attribute models.
 
         Parameters
         ----------
         model
-                Instance of a model from darts. Will be refitted even if it has already been.
+                Instance of a TimeSeriesModel or a raw Darts model.
         gridsearch : bool, optional
-                Whether to perform a gridsearch (default is False)
+                Whether to perform a gridsearch (default is False). Only for Darts models.
         parameters : dict, optional
                 Parameters to test if a gridsearch is performed (default is None)
         save_model : bool, optional
                 Whether to save the model in a file in Signal.path (default is False).
-                When True, also saves data, train and test set, and transformed data (if it exists).
-                If the same model with different parameters has previously been saved from the same Signal object,
-                the file will be overwritten.
+        decomposition : str, optional
+                Name of a decomposition created by :meth:`decompose`. When set,
+                the model is trained on the residual and predictions are
+                recomposed back to the original signal space.
 
         Returns
         -------
         None
         """
-        self.models[model.__class__.__name__] = Model(self).apply(copy.deepcopy(model), gridsearch, parameters)
+        if not isinstance(model, TimeSeriesModel):
+            if gridsearch and parameters is None:
+                raise ValueError("Please enter the parameters")
+            gridsearch_params = parameters if gridsearch else None
+            model = DartsModel(model, gridsearch_params=gridsearch_params)
+
+        model = copy.deepcopy(model)
+
+        if decomposition is not None:
+            decomp = self._decompositions[decomposition]
+            decomp_copy = DecompositionModel()
+            decomp_copy._ops = copy.deepcopy(decomp._ops)
+            model._decomposition = decomp_copy
+            name = f"{decomposition}__{model.name}"
+        else:
+            name = model.name
+
+        self.models[name] = self._fit_and_predict(model)
         if save_model:
-            joblib.dump(self.models[model.__class__.__name__], os.path.join(self.path,
-                                                                            f'{model.__class__.__name__}_train_jlib'))
-            joblib.dump(self.rest_data, os.path.join(self.path, 'rest_data_jlib'))
-            joblib.dump(self.rest_train_data, os.path.join(self.path, 'rest_train_data_jlib'))
-            joblib.dump(self.test_data, os.path.join(self.path, 'test_data_jlib'))
-            joblib.dump(self.train_data, os.path.join(self.path, 'train_data_jlib'))
+            if self.path is None:
+                raise ValueError(
+                    "Cannot save model: no path was provided when creating the Signal. "
+                    "Pass a `path` argument to Signal() or set `save_model=False`."
+                )
+            persistence.save_model(self.path, name, self.models[name])
+            persistence.save_common_data(self.path, self.train_data, self.test_data)
+
+    # -------------------------------------------------------------------
+    # Scoring
+    # -------------------------------------------------------------------
 
     def compute_scores(self, list_metrics: list[str] = None, axis=1) -> None:
         """
@@ -302,201 +409,93 @@ class Signal(ABC):
             self.models[model]['scores'][score_type] = call_metric.compute_scores(model, axis)
         self.performance_models[score_type] = call_metric.scores_comparison(axis)
 
-    def apply_aggregated_model(self, list_models: list[object], refit: bool = False, save_model: bool = False) -> None:
-        """
-        Aggregates a given list of models according to their performance on test data.
+    # -------------------------------------------------------------------
+    # Refit & Forecasting
+    # -------------------------------------------------------------------
 
-        Creates a new model "AggregatedModel" in the attribute models.
+    def refit(self, name: str = None) -> None:
+        """Refit model(s) on the full dataset (train + test).
 
-        Parameters
-        ----------
-        list_models :
-                List of instances of models.
-        refit : bool, optional
-                Whether to refit estimators even if they were previously fitted (default is False).
-                Ignored for estimators not previously fitted.
-        save_model : bool, optional
-                Whether to save the model in a file in Signal.path (default is False).
-                When True, also saves data, train and test set, and transformed data (if it exists).
-                If the same model with different parameters has previously been saved from the same Signal object,
-                the file will be overwritten.
-
-        Returns
-        -------
-        None
-        """
-        dict_models = {model.__class__.__name__: model for model in list_models}
-        if refit:
-            for model in dict_models.values():
-                self.apply_model(model)
-        else:
-            for model_name, model in dict_models.items():
-                if model_name not in self.models.keys():
-                    print(f'{model_name} has not yet been fitted. Fitting {model_name}...')
-                    self.apply_model(model)
-                    if save_model:
-                        joblib.dump(self.models[model_name], os.path.join(self.path, f'{model_name}_train_jlib'))
-        self.models['AggregatedModel'] = AggregatedModel(self).apply(dict_models)
-        if save_model:
-            joblib.dump(self.models['AggregatedModel'], os.path.join(self.path, 'AggregatedModel_train_jlib'))
-            joblib.dump(self.rest_data, os.path.join(self.path, 'rest_data_jlib'))
-            joblib.dump(self.rest_train_data, os.path.join(self.path, 'rest_train_data_jlib'))
-            joblib.dump(self.test_data, os.path.join(self.path, 'test_data_jlib'))
-            joblib.dump(self.train_data, os.path.join(self.path, 'train_data_jlib'))
-
-    def forecast(self, model_name: str, horizon: int, save_model: bool = False) -> None:
-        """
-        Generates forecasts for future dates.
-
-        Fills models attribute with a 'forecast' key and a 'final estimator' key.
+        Must be called before :meth:`forecast`.  Each model is deep-copied
+        so that the original (train-only) estimator in
+        ``models[name].estimator_on_train`` is preserved.
 
         Parameters
         ----------
-        model_name : str
-                Name of a model. If AggregatedModel, forecasts will be computed with the models included in the
-                aggregation.
+        name : str, optional
+            Model key to refit.  If ``None``, all models are refitted.
+        """
+        names = [name] if name else list(self.models.keys())
+        for n in names:
+            if n not in self.models:
+                raise ValueError(f"Model '{n}' has not been trained.")
+            result = self.models[n]
+            result.estimator_on_all = copy.deepcopy(result.estimator_on_train)
+            result.estimator_on_all.fit(self.data, covariates=self._covariates)
+
+    def forecast(self, name: str, horizon: int, save_model: bool = False) -> pd.DataFrame:
+        """Forecast *horizon* steps ahead.
+
+        Before :meth:`refit`: uses the train-only model — the forecast
+        starts at the end of *train_data* (covers the test period and
+        potentially beyond).
+
+        After :meth:`refit`: uses the full-data model — the forecast
+        starts at the end of the full dataset (true future).
+
+        Parameters
+        ----------
+        name : str
+            Model key (as stored in ``signal.models``).
         horizon : int
-                Horizon of prediction.
+            Number of steps to forecast.
         save_model : bool, optional
-                Whether to save the model in a file in Signal.path (default is False).
-                When True, also saves data, train and test set, and transformed data (if it exists).
-                If the same model with different parameters has previously been saved from the same Signal object,
-                the file will be overwritten.
+            Whether to persist the result to disk (default ``False``).
 
         Returns
         -------
-        None
+        pd.DataFrame
         """
-        if model_name == 'AggregatedModel':
-            if 'AggregatedModel' not in self.models.keys():
-                raise Exception('Aggregated Model has not been trained. Use method apply_aggregated_model first.')
-            for model in self.models['AggregatedModel']['models'].keys():
-                if 'final_estimator' not in self.models[model].keys():
-                    print(f"Fitting model {model} on whole dataset...")
-                    self.models[model]['final_estimator'] = Model(self).compute_final_estimator(model)
-                self.models[model]['forecast'] = self.models[model]['final_estimator'].predict(horizon)
-                if self.operation_data is not None:
-                    if self.operation_data.dict_op:
-                        self.models[model]['forecast'] = TimeSeries.from_dataframe(
-                            self.operation_data.transform(self.models[model]['forecast'].pd_dataframe()))
-                if save_model:
-                    joblib.dump(self.models[model], os.path.join(self.path, f'{model}_final_jlib'))
+        if not self._covariates.is_empty:
+            validate_covariates(self.data.index, self._covariates,
+                                forecast_horizon=horizon)
+        if name not in self.models:
+            raise ValueError(f'{name} has not been trained.')
+        result = self.models[name]
+        estimator = result.estimator_on_all if result.estimator_on_all is not None else result.estimator_on_train
+        result.forecast_data = estimator.forecast(horizon)
+        # Correct forecast index — Darts may infer wrong timestamps.
+        # Mirrors the alignment done for test predictions in _fit_and_predict.
+        anchor_idx = self.data.index if result.estimator_on_all is not None else self.train_data.index
+        correct_idx = _make_future_index(anchor_idx, horizon)
+        if len(result.forecast_data) == horizon:
+            result.forecast_data.index = correct_idx
+        if save_model:
+            if self.path is None:
+                raise ValueError(
+                    "Cannot save model: no path was provided when creating the Signal. "
+                    "Pass a `path` argument to Signal() or set `save_model=False`."
+                )
+            persistence.save_model(self.path, name, result, suffix="final")
+            persistence.save_common_data(self.path, self.train_data, self.test_data)
+        return result.forecast_data
 
-            self.models['AggregatedModel']['forecast'] = AggregatedModel(self).compute_final_estimator()
-            if save_model:
-                joblib.dump(self.models['AggregatedModel'], os.path.join(self.path, 'AggregatedModel_final_jlib'))
-                joblib.dump(self.rest_data, os.path.join(self.path, 'rest_data_jlib'))
-                joblib.dump(self.rest_train_data, os.path.join(self.path, 'rest_train_data_jlib'))
-                joblib.dump(self.test_data, os.path.join(self.path, 'test_data_jlib'))
-                joblib.dump(self.train_data, os.path.join(self.path, 'train_data_jlib'))
+    # -------------------------------------------------------------------
+    # Confidence intervals
+    # -------------------------------------------------------------------
 
-        else:
-            if model_name not in self.models.keys():
-                raise Exception(f'{model_name} has not been trained.')
-            if 'final_estimator' not in self.models[model_name].keys():
-                print(f"Fitting model {model_name} on whole dataset...")
-                self.models[model_name]['final_estimator'] = Model(self).compute_final_estimator(model_name)
-            self.models[model_name]['forecast'] = self.models[model_name]['final_estimator'].predict(horizon)
-            if self.operation_data is not None:
-                if self.operation_data.dict_op:
-                    self.models[model_name]['forecast'] = TimeSeries.from_dataframe(
-                        self.operation_data.transform(self.models[model_name]['forecast'].pd_dataframe()))
-            if save_model:
-                joblib.dump(self.models[model_name], os.path.join(self.path, f'{model_name}_final_jlib'))
-                joblib.dump(self.rest_data, os.path.join(self.path, 'rest_data_jlib'))
-                joblib.dump(self.rest_train_data, os.path.join(self.path, 'rest_train_data_jlib'))
-                joblib.dump(self.test_data, os.path.join(self.path, 'test_data_jlib'))
-                joblib.dump(self.train_data, os.path.join(self.path, 'train_data_jlib'))
+    def compute_conf_intervals(self, **kwargs):
+        """Backward-compatible delegate to :meth:`signal.ci.compute`."""
+        self.ci.compute(**kwargs)
 
-    def _conf_interval_test(self, model_name: str, window_size: int = 6):
-        if model_name not in self.models.keys():
-            raise AttributeError(f'{model_name} has not been fitted.')
-        pred = self.models[model_name]['predictions']
-        df_itv = pd.DataFrame(index=pred.time_index, columns=pred.columns)
-        df_residuals = df_itv.copy()
-        std = {}
-        for ref in pred.columns:
-            errors = self.test_data[ref].values - pred[ref].values()[:, 0]
-            df_residuals[ref] = errors
-
-            std[ref] = pd.Series(errors).rolling(window=window_size).std().values
-
-            weights = np.arange(1, len(pred) + 1, dtype=float)
-
-            itv_inf = pred[ref].values()[:, 0] - 1.96 * std[ref] * np.sqrt(weights)
-            itv_sup = pred[ref].values()[:, 0] + 1.96 * std[ref] * np.sqrt(weights)
-
-            df_itv[ref] = list(zip(itv_inf, itv_sup))
-        self.models[model_name]['test_confidence_interval'] = df_itv
-        self.models[model_name]['test_residuals'] = df_residuals
-
-    def _conf_interval_forecast(self, model_name: str):
-        if model_name not in self.models.keys():
-            raise AttributeError(f'{model_name} has not been fitted.')
-        if 'forecast' not in self.models[model_name].keys():
-            raise AttributeError(f'No forecasts have been computed with model {model_name}.')
-
-        pred = self.models[model_name]['forecast']
-        df_itv = pd.DataFrame(index=pred.time_index, columns=pred.columns)
-
-        for ref in pred.columns:
-            std = np.std(self.models[model_name]['test_residuals'][ref])
-
-            weights = np.arange(1, len(pred) + 1, dtype=float)
-
-            itv_inf = pred[ref].values()[:, 0] - 1.96 * std * np.sqrt(weights)
-            itv_sup = pred[ref].values()[:, 0] + 1.96 * std * np.sqrt(weights)
-
-            df_itv[ref] = list(zip(itv_inf, itv_sup))
-
-        self.models[model_name]['forecast_confidence_interval'] = df_itv
-
-    def compute_conf_intervals(self, window_size: int = 10, save=False):
-        if not self.models:
-            raise AttributeError('No predictions have been found.')
-        for model_ in self.models.keys():
-            self._conf_interval_test(model_, window_size)
-            if 'forecast' in self.models[model_].keys():
-                self._conf_interval_forecast(model_)
-            if save:
-                joblib.dump(self.models[model_], os.path.join(self.path, f'{model_}_train_jlib'))
-                if 'forecast' in self.models[model_].keys():
-                    joblib.dump(self.models[model_], os.path.join(self.path, f'{model_}_final_jlib'))
+    # -------------------------------------------------------------------
+    # Persistence
+    # -------------------------------------------------------------------
 
     def get_saved_models(self) -> None:
-        """
-        Gets previously fitted models saved in joblib files in Signal.path and saves them in attribute models.
-        """
-        mod = "*jlib"
-        files = glob.glob(os.path.join(self.path, mod))
-        if not files:
-            warnings.warn("No saved models were found.")
-        else:
-            for file in files:
-                filename = os.path.basename(file)
-                match_data = re.search(r'(.+)_data_jlib', filename)
-                if match_data:
-                    name = match_data.group(1)
-                    if name == 'rest':
-                        self.__rest_data = joblib.load(file)
-                    elif name == 'rest_train':
-                        self.__rest_train_data = joblib.load(file)
-                    elif name == 'test':
-                        self.__test_data = joblib.load(file)
-                    elif name == 'train':
-                        self.__train_data = joblib.load(file)
-                else:
-                    match_final = re.search(r'(.+)_final_jlib', filename)
-                    if match_final:
-                        name = match_final.group(1)
-                        self.models[name] = joblib.load(file)
-                    else:
-                        match_train = re.search(r'(.+)_train_jlib', filename)
-                        if match_train:
-                            name = match_train.group(1)
-                            if name not in self.models.keys():
-                                self.models[name] = joblib.load(file)
-                            elif 'forecast' not in self.models[name].keys():
-                                self.models[name] = joblib.load(file)
-                        else:
-                            print(f"File {filename} does not correspond to a saved model.")
+        """Gets previously fitted models saved in joblib files in Signal.path and saves them in attribute models."""
+        def set_train(data):
+            self._train_data = data
+        def set_test(data):
+            self._test_data = data
+        persistence.load_saved_models(self.path, self.models, set_train, set_test)

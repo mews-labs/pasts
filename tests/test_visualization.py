@@ -1,31 +1,35 @@
+import matplotlib.figure
 import pytest
-from darts.models import ExponentialSmoothing, AutoARIMA
+from matplotlib import pyplot as plt
+from darts.models import ExponentialSmoothing, AutoARIMA, XGBModel
 
 from pasts.signal import Signal
-from pasts.visualization import Visualization
+from pasts.components.aggregated_model import AggregatedModel
+from pasts.components.trend import LinearTrend
 
 
 def test_errors_visualization(get_univariate_data, get_multivariate_data):
     signal = Signal(get_univariate_data, 'tests')
     signal_m = Signal(get_multivariate_data, 'tests')
-    with pytest.raises(Exception):
-        Visualization(signal_m).acf_plot()
-        Visualization(signal).show_predictions()
+    with pytest.raises(ValueError):
+        signal_m.plot.acf()
+    with pytest.raises(ValueError):
+        signal.plot.predictions()
 
 
-def test_plot_signal(get_univariate_data, get_multivariate_data):
-    signal = Signal(get_univariate_data, 'tests')
+def test_plot_signal(get_multivariate_data):
     signal_m = Signal(get_multivariate_data, 'tests')
-    Visualization(signal_m).plot_signal(display=False)
-    tstamp = '1958-12-01'
-    signal.validation_split(tstamp)
-    signal.apply_operations(['trend', 'seasonality'])
-    Visualization(signal).plot_signal(display=False)
+
+    fig = signal_m.plot()
+    assert isinstance(fig, matplotlib.figure.Figure)
+    plt.close(fig)
 
 
 def test_acf_plot(get_univariate_data):
     signal = Signal(get_univariate_data, 'tests')
-    Visualization(signal).acf_plot()
+    fig = signal.plot.acf()
+    assert isinstance(fig, matplotlib.figure.Figure)
+    plt.close(fig)
 
 
 def test_show_predictions(get_univariate_data):
@@ -33,13 +37,46 @@ def test_show_predictions(get_univariate_data):
     tstamp = '1958-12-01'
     signal.validation_split(tstamp)
     signal.apply_model(ExponentialSmoothing())
-    Visualization(signal).show_predictions(display=False)
+
+    fig = signal.plot.predictions()
+    assert isinstance(fig, matplotlib.figure.Figure)
+    plt.close(fig)
+
+
+def test_show_predictions_with_fitted(get_univariate_data):
+    signal = Signal(get_univariate_data, 'tests')
+    tstamp = '1958-12-01'
+    signal.validation_split(tstamp)
+    signal.apply_model(ExponentialSmoothing())
+
+    fig = signal.plot.predictions(show_fitted=True)
+    assert isinstance(fig, matplotlib.figure.Figure)
+    plt.close(fig)
+
+
+def test_show_predictions_with_fitted_decomposition(get_univariate_data):
+    signal = Signal(get_univariate_data, 'tests')
+    tstamp = '1958-12-01'
+    signal.validation_split(tstamp)
+    signal.decompose("trend")
+    signal.decompositions["trend"] -= LinearTrend()
+    signal.apply_model(XGBModel(lags=12), decomposition="trend")
+
+    fig = signal.plot.predictions(show_fitted=True)
+    assert isinstance(fig, matplotlib.figure.Figure)
+    plt.close(fig)
 
 
 def test_show_forecast(get_univariate_data):
     signal = Signal(get_univariate_data, 'tests')
     tstamp = '1958-12-01'
     signal.validation_split(tstamp)
-    signal.apply_aggregated_model([AutoARIMA(), ExponentialSmoothing()])
+    signal.apply_model(AggregatedModel(
+        {'AutoARIMA': AutoARIMA(), 'ExponentialSmoothing': ExponentialSmoothing()},
+    ))
+    signal.refit('AggregatedModel')
     signal.forecast('AggregatedModel', 12)
-    Visualization(signal).show_forecast(display=False)
+
+    fig = signal.plot.forecast()
+    assert isinstance(fig, matplotlib.figure.Figure)
+    plt.close(fig)
